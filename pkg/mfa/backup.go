@@ -1,99 +1,120 @@
 package mfa
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"strings"
 
-	"github.com/hyp3rd/ewrap"
-
 	"github.com/hyp3rd/sectools/pkg/password"
 )
 
 const (
-	backupDefaultCount             = 10
-	backupMinCount                 = 1
-	backupMaxCount                 = 20
-	backupDefaultLength            = 12
-	backupMinLength                = 8
-	backupMaxLength                = 32
-	backupDefaultGroupSize         = 4
-	backupGroupDisabled            = 0
-	backupMinAlphabetSize          = 16
-	backupGenerationAttemptsPerKey = 10
-	backupGroupSeparator           = "-"
-	backupDefaultAlphabet          = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // cspell:disable-line
-	byteRange                      = 256
+	backupDefaultCount     = 10
+	backupMinCount         = 1
+	backupMaxCount         = 20
+	backupDefaultLength    = 12
+	backupMinLength        = 8
+	backupMaxLength        = 32
+	backupDefaultGroupSize = 4
+	backupMinAlphabetSize  = 16
+	backupGroupSeparator   = '-'
+	// backupDefaultAlphabet has 32 symbols, five bits each. It leaves out I, O,
+	// 0 and 1, which are easily mistaken for one another.
+	backupDefaultAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // cspell:disable-line
+
+	// backupMaxInputLen bounds the text of a user-supplied code, separators included.
+	backupMaxInputLen = 128
+	// backupAttemptsPerCode bounds the search for codes that are distinct
+	// within one set. A working random source needs one attempt per code.
+	backupAttemptsPerCode = 10
+	// backupDrawRounds bounds how many batches of random bytes one code may
+	// use. A working random source needs one batch, occasionally two.
+	backupDrawRounds = 16
+
+	// byteValues is the number of values a random byte can take.
+	byteValues = 256
+	// noMatch is the index reported when no stored hash matches a code.
+	noMatch = -1
 )
 
-// BackupHasher hashes and verifies backup codes for storage.
+// BackupHasher hashes backup codes for storage and checks codes against the
+// stored hashes.
+//
+// Implement it to use a scheme other than the built-in Argon2id and bcrypt.
+// Both methods receive the bare code: upper case, without separators. Hash
+// must salt its output, so that equal codes do not produce equal hashes.
+// Implementations must be safe for concurrent use.
 type BackupHasher interface {
+	// Hash returns an encoded hash of code that Verify can check later.
 	Hash(code []byte) (string, error)
+	// Verify reports whether code matches hash. A mismatch is (false, nil); an
+	// error means that hash could not be read.
 	Verify(code []byte, hash string) (bool, error)
 }
 
-type argon2idBackupHasher struct {
-	hasher *password.Argon2idHasher
+// passwordHasher adapts a hasher from the password package. Those also report
+// whether a hash should be upgraded, which means nothing for a code that is
+// spent the moment it matches.
+type passwordHasher struct {
+	hasher password.Hasher
 }
 
-func (h argon2idBackupHasher) Hash(code []byte) (string, error) {
+func (h passwordHasher) Hash(code []byte) (string, error) {
 	return h.hasher.Hash(code)
 }
 
-func (h argon2idBackupHasher) Verify(code []byte, hash string) (bool, error) {
-	ok, _, err := h.hasher.Verify(code, hash)
+func (h passwordHasher) Verify(code []byte, hash string) (bool, error) {
+	matched, _, err := h.hasher.Verify(code, hash)
 
-	return ok, err
+	return matched, err
 }
 
-type bcryptBackupHasher struct {
-	hasher *password.BcryptHasher
-}
-
-func (h bcryptBackupHasher) Hash(code []byte) (string, error) {
-	return h.hasher.Hash(code)
-}
-
-func (h bcryptBackupHasher) Verify(code []byte, hash string) (bool, error) {
-	ok, _, err := h.hasher.Verify(code, hash)
-
-	return ok, err
-}
-
-// BackupCodeSet contains the generated backup codes and their hashes.
+// BackupCodeSet is a freshly generated set of backup codes.
+//
+// Codes[i] is the code whose hash is Hashes[i]. Show Codes to the user once
+// and keep no copy; store Hashes.
 type BackupCodeSet struct {
-	Codes  []string
+	// Codes are the codes in display form, grouped with hyphens.
+	Codes []string
+	// Hashes are the hashes to store, in the same order as Codes.
 	Hashes []string
 }
 
-// BackupCodeManager generates and verifies recovery codes.
-// Instances are immutable and safe for concurrent use.
+// BackupCodeManager generates and verifies backup codes: single-use codes
+// that let a user sign in after losing their authenticator.
+//
+// The manager stores nothing. [BackupCodeManager.Generate] returns hashes for
+// the caller to store, and [BackupCodeManager.Verify] reports which stored
+// hash a code matches so that the caller can delete it.
+//
+// By default a set has 10 codes of 12 characters (60 bits each), displayed as
+// XXXX-XXXX-XXXX and hashed with Argon2id.
+//
+// A BackupCodeManager is immutable and safe for concurrent use.
 type BackupCodeManager struct {
-	cfg      backupConfig
-	hasher   BackupHasher
-	alphabet []byte
-	allowed  [byteRange]bool
-	reader   io.Reader
+	count     int
+	length    int
+	groupSize int
+	alphabet  []byte
+	allowed   [byteValues]bool
+	hasher    BackupHasher
+	reader    io.Reader
+	guard     guard
 }
 
-// BackupOption configures backup code generation and verification.
-type BackupOption func(*backupConfig) error
-
-type backupConfig struct {
-	count       int
-	length      int
-	groupSize   int
-	alphabet    string
-	hasher      BackupHasher
-	hasherSet   bool
-	reader      io.Reader
-	rateLimiter RateLimiter
-}
-
-// NewBackupCodeManager constructs a backup code manager with safe defaults.
+// NewBackupCodeManager returns a manager with the defaults described on
+// [BackupCodeManager], adjusted by opts. A nil option is ignored. Errors match
+// [ErrInvalidMFAConfig] or [ErrMFAConflictingOptions].
 func NewBackupCodeManager(opts ...BackupOption) (*BackupCodeManager, error) {
-	cfg := defaultBackupConfig()
+	cfg := backupConfig{
+		count:     backupDefaultCount,
+		length:    backupDefaultLength,
+		groupSize: backupDefaultGroupSize,
+		alphabet:  []byte(backupDefaultAlphabet),
+		reader:    rand.Reader,
+	}
 
 	for _, opt := range opts {
 		if opt == nil {
@@ -106,114 +127,281 @@ func NewBackupCodeManager(opts ...BackupOption) (*BackupCodeManager, error) {
 		}
 	}
 
-	err := validateBackupConfig(&cfg)
-	if err != nil {
-		return nil, err
+	// The group size and the length can be set in either order, so they are
+	// checked against each other only now.
+	if cfg.groupSize > cfg.length {
+		return nil, fmt.Errorf("%w: group size %d is larger than the code length %d", ErrInvalidMFAConfig, cfg.groupSize, cfg.length)
 	}
 
-	normalizedAlphabet, allowed, err := normalizeAlphabet(cfg.alphabet)
-	if err != nil {
-		return nil, err
+	if cfg.hasher == nil {
+		hasher, err := password.NewArgon2id(password.Argon2idInteractive())
+		if err != nil {
+			return nil, fmt.Errorf("%w: default hasher: %w", ErrInvalidMFAConfig, err)
+		}
+
+		cfg.hasher = passwordHasher{hasher: hasher}
 	}
 
-	hasher, err := resolveBackupHasher(&cfg)
-	if err != nil {
-		return nil, err
+	manager := &BackupCodeManager{
+		count:     cfg.count,
+		length:    cfg.length,
+		groupSize: cfg.groupSize,
+		alphabet:  cfg.alphabet,
+		hasher:    cfg.hasher,
+		reader:    cfg.reader,
+		guard:     guard{limiter: cfg.limiter},
 	}
 
-	reader := cfg.reader
-	if reader == nil {
-		reader = rand.Reader
+	for _, symbol := range cfg.alphabet {
+		manager.allowed[symbol] = true
 	}
 
-	return &BackupCodeManager{
-		cfg:      cfg,
-		hasher:   hasher,
-		alphabet: []byte(normalizedAlphabet),
-		allowed:  allowed,
-		reader:   reader,
-	}, nil
+	return manager, nil
 }
 
-// Generate produces a set of backup codes and hashes for storage.
+// Generate returns a new set of codes together with their hashes.
+//
+// Generating a set does not invalidate an earlier one: replace the stored
+// hashes with the new ones to do that.
+//
+// Errors match [ErrMFABackupGenerationFailed] if the random source fails or
+// keeps producing unusable output, and [ErrMFABackupHashFailed] if the hasher
+// fails. Hashing is deliberately slow, so generating a set takes noticeably
+// longer than generating a key.
 func (m *BackupCodeManager) Generate() (BackupCodeSet, error) {
-	target := m.cfg.count
-	codes := make([]string, 0, target)
-	hashes := make([]string, 0, target)
-	seen := make(map[string]struct{}, target)
+	set := BackupCodeSet{
+		Codes:  make([]string, 0, m.count),
+		Hashes: make([]string, 0, m.count),
+	}
 
-	maxAttempts := m.cfg.count * backupGenerationAttemptsPerKey
-	attempts := 0
+	seen := make(map[string]struct{}, m.count)
 
-	for len(codes) < target {
-		if attempts >= maxAttempts {
-			return BackupCodeSet{}, ErrMFABackupGenerationFailed
-		}
-
-		raw, err := m.generateRawCode()
+	for range m.count * backupAttemptsPerCode {
+		code, err := m.draw()
 		if err != nil {
-			return BackupCodeSet{}, fmt.Errorf(mfaWrapFormat, ErrMFABackupGenerationFailed, err)
+			return BackupCodeSet{}, err
 		}
 
-		attempts++
-
-		if _, exists := seen[raw]; exists {
+		_, duplicate := seen[string(code)]
+		if duplicate {
 			continue
 		}
 
-		seen[raw] = struct{}{}
+		seen[string(code)] = struct{}{}
 
-		hash, err := m.hasher.Hash([]byte(raw))
+		hash, err := m.hasher.Hash(code)
 		if err != nil {
-			return BackupCodeSet{}, fmt.Errorf(mfaWrapFormat, ErrMFABackupHashFailed, err)
+			return BackupCodeSet{}, fmt.Errorf("%w: %w", ErrMFABackupHashFailed, err)
 		}
 
-		codes = append(codes, formatBackupCode(raw, m.cfg.groupSize))
-		hashes = append(hashes, hash)
+		set.Codes = append(set.Codes, m.format(code))
+		set.Hashes = append(set.Hashes, hash)
+
+		if len(set.Codes) == m.count {
+			return set, nil
+		}
 	}
 
-	return BackupCodeSet{Codes: codes, Hashes: hashes}, nil
+	return BackupCodeSet{}, fmt.Errorf("%w: the random source keeps repeating itself", ErrMFABackupGenerationFailed)
 }
 
-// Verify checks a backup code and returns the remaining hashes if it matched.
-func (m *BackupCodeManager) Verify(code string, hashes []string) (bool, []string, error) {
-	err := checkRateLimiter(m.cfg.rateLimiter)
+// Verify checks code against the stored hashes and returns the index of the
+// hash it matches.
+//
+// A backup code is single-use, and the manager stores nothing, so the caller
+// must delete hashes[index] before granting access. Delete that one row and
+// check that exactly one row was affected, or use a compare-and-swap; writing
+// back "the hashes that are left" lets two concurrent requests both spend the
+// same code.
+//
+// The code may be typed in lower case and with or without its separators. On
+// failure the index is -1 and the error matches:
+//
+//   - [ErrMFAInvalidCode] if the code is malformed or matches no hash;
+//   - [ErrMFABackupVerificationFailed] if no hash matched and at least one
+//     could not be read, so the code cannot be called wrong with certainty, or
+//     if ctx ended before the search did;
+//   - [ErrMFARateLimited] if a [RateLimiter] refused the attempt.
+//
+// A hash that cannot be read does not stop a code from matching another one.
+//
+// Verify runs the hasher against each stored hash until one matches, and a
+// wrong code is tried against all of them. With the default hasher every try
+// takes milliseconds of CPU time on up to four cores and 64 MiB of memory, so
+// always attach a rate limiter with [WithBackupRateLimiter]. Each hash is
+// checked with the parameters recorded in it, and all hashes must come from
+// the same kind of hasher as the manager is configured with.
+func (m *BackupCodeManager) Verify(ctx context.Context, code string, hashes []string) (int, error) {
+	err := m.guard.admit(ctx)
 	if err != nil {
-		return false, nil, err
+		return noMatch, err
 	}
 
-	normalized, err := m.normalizeBackupCode(code)
-	if err != nil {
-		return false, nil, err
+	index, err := m.verify(ctx, code, hashes)
+	m.guard.settle(ctx, err)
+
+	return index, err
+}
+
+func (m *BackupCodeManager) verify(ctx context.Context, code string, hashes []string) (int, error) {
+	bare, ok := m.normalize(code)
+	if !ok {
+		return noMatch, ErrMFAInvalidCode
 	}
 
-	remaining := make([]string, 0, len(hashes))
+	var unreadable error
 
-	for _, hash := range hashes {
-		ok, err := m.hasher.Verify([]byte(normalized), hash)
+	for index, hash := range hashes {
+		err := ctx.Err()
 		if err != nil {
-			return false, nil, fmt.Errorf(mfaWrapFormat, ErrMFABackupVerificationFailed, err)
+			return noMatch, fmt.Errorf("%w: %w", ErrMFABackupVerificationFailed, err)
 		}
 
-		if ok {
+		matched, err := m.hasher.Verify(bare, hash)
+		if err != nil {
+			// Keep going: one damaged hash must not lock the user out of the
+			// codes that are intact. It is only reported if nothing matches.
+			unreadable = err
+
 			continue
 		}
 
-		remaining = append(remaining, hash)
+		if matched {
+			return index, nil
+		}
 	}
 
-	if len(remaining) == len(hashes) {
-		return false, remaining, nil
+	if unreadable != nil {
+		return noMatch, fmt.Errorf("%w: a stored hash could not be read: %w", ErrMFABackupVerificationFailed, unreadable)
 	}
 
-	return true, remaining, nil
+	return noMatch, ErrMFAInvalidCode
 }
 
-// WithBackupCodeCount sets the number of backup codes to generate.
+// draw returns one code in which every symbol is equally likely.
+func (m *BackupCodeManager) draw() ([]byte, error) {
+	// A byte has 256 values. Unless the alphabet size divides 256, reducing a
+	// byte modulo the size would make the first symbols more likely than the
+	// rest, so bytes at or above the largest multiple of the size are skipped.
+	usable := byteValues - byteValues%len(m.alphabet)
+
+	code := make([]byte, 0, m.length)
+	batch := make([]byte, m.length)
+
+	for range backupDrawRounds {
+		_, err := io.ReadFull(m.reader, batch)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reading random bytes: %w", ErrMFABackupGenerationFailed, err)
+		}
+
+		for _, value := range batch {
+			if int(value) >= usable {
+				continue
+			}
+
+			code = append(code, m.alphabet[int(value)%len(m.alphabet)])
+			if len(code) == m.length {
+				return code, nil
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("%w: the random source keeps producing unusable bytes", ErrMFABackupGenerationFailed)
+}
+
+// format returns a code in display form, with a separator between groups.
+func (m *BackupCodeManager) format(code []byte) string {
+	if m.groupSize == 0 || m.groupSize >= len(code) {
+		return string(code)
+	}
+
+	var display strings.Builder
+
+	display.Grow(len(code) + len(code)/m.groupSize)
+
+	for index, symbol := range code {
+		if index > 0 && index%m.groupSize == 0 {
+			display.WriteByte(backupGroupSeparator)
+		}
+
+		display.WriteByte(symbol)
+	}
+
+	return display.String()
+}
+
+// normalize turns what a user typed into the bare code: separators removed
+// and letters in upper case. It reports false unless the result has the
+// configured length and uses only symbols of the alphabet.
+func (m *BackupCodeManager) normalize(input string) ([]byte, bool) {
+	if len(input) > backupMaxInputLen {
+		return nil, false
+	}
+
+	code := make([]byte, 0, m.length)
+
+	for index := range len(input) {
+		symbol := input[index]
+
+		switch {
+		case isSeparator(symbol):
+			continue
+		case symbol >= 'a' && symbol <= 'z':
+			symbol -= 'a' - 'A'
+		default:
+			// Checked against the alphabet below.
+		}
+
+		if !m.allowed[symbol] {
+			return nil, false
+		}
+
+		code = append(code, symbol)
+	}
+
+	return code, len(code) == m.length
+}
+
+// BackupOption configures [NewBackupCodeManager].
+type BackupOption func(*backupConfig) error
+
+type backupConfig struct {
+	count     int
+	length    int
+	groupSize int
+	alphabet  []byte
+	hasher    BackupHasher
+	reader    io.Reader
+	limiter   RateLimiter
+}
+
+// setHasher installs a hasher, refusing to replace one that an earlier option
+// already chose: which of the two was meant cannot be guessed.
+func (c *backupConfig) setHasher(hasher BackupHasher) error {
+	if c.hasher != nil {
+		return fmt.Errorf("%w: a backup hasher is already configured", ErrMFAConflictingOptions)
+	}
+
+	c.hasher = hasher
+
+	return nil
+}
+
+// WithBackupCodeCount sets how many codes a set has, from 1 to 20. The default
+// is 10.
+//
+// [BackupCodeManager.Verify] checks a code against every stored hash, so its
+// cost grows with the size of the set.
 func WithBackupCodeCount(count int) BackupOption {
 	return func(cfg *backupConfig) error {
 		if count < backupMinCount || count > backupMaxCount {
-			return ErrInvalidMFAConfig
+			return fmt.Errorf(
+				"%w: code count must be between %d and %d, got %d",
+				ErrInvalidMFAConfig,
+				backupMinCount,
+				backupMaxCount,
+				count,
+			)
 		}
 
 		cfg.count = count
@@ -222,11 +410,23 @@ func WithBackupCodeCount(count int) BackupOption {
 	}
 }
 
-// WithBackupCodeLength sets the length of each backup code.
+// WithBackupCodeLength sets how many characters a code has, separators not
+// counted, from 8 to 32. The default is 12.
+//
+// With the default alphabet every character adds five bits, so the default
+// gives 60 bits per code. Shorter codes are easier to type and easier to
+// guess from a stolen hash. Changing the length invalidates every stored
+// code, because a code of the old length is no longer accepted as input.
 func WithBackupCodeLength(length int) BackupOption {
 	return func(cfg *backupConfig) error {
 		if length < backupMinLength || length > backupMaxLength {
-			return ErrInvalidMFAConfig
+			return fmt.Errorf(
+				"%w: code length must be between %d and %d, got %d",
+				ErrInvalidMFAConfig,
+				backupMinLength,
+				backupMaxLength,
+				length,
+			)
 		}
 
 		cfg.length = length
@@ -235,11 +435,15 @@ func WithBackupCodeLength(length int) BackupOption {
 	}
 }
 
-// WithBackupCodeGroupSize sets the grouping size for formatting.
+// WithBackupCodeGroupSize sets how many characters stand between the hyphens
+// of a displayed code. The default is 4; 0 displays codes without hyphens.
+// The size must not exceed the code length.
+//
+// Grouping only affects display. Verification ignores hyphens and spaces.
 func WithBackupCodeGroupSize(size int) BackupOption {
 	return func(cfg *backupConfig) error {
-		if size < backupGroupDisabled {
-			return ErrInvalidMFAConfig
+		if size < 0 {
+			return fmt.Errorf("%w: group size must not be negative, got %d", ErrInvalidMFAConfig, size)
 		}
 
 		cfg.groupSize = size
@@ -248,81 +452,79 @@ func WithBackupCodeGroupSize(size int) BackupOption {
 	}
 }
 
-// WithBackupCodeAlphabet sets the alphabet used for backup code generation.
+// WithBackupCodeAlphabet sets the symbols codes are made of: at least 16
+// distinct characters from A-Z and 0-9. Lower-case letters are upper-cased.
+//
+// The default has 32 symbols and avoids I, O, 0 and 1. Changing the alphabet
+// invalidates stored codes that use symbols the new one lacks.
 func WithBackupCodeAlphabet(alphabet string) BackupOption {
 	return func(cfg *backupConfig) error {
-		trimmed := strings.TrimSpace(alphabet)
-		if trimmed == "" {
-			return ErrInvalidMFAConfig
+		symbols, err := parseAlphabet(alphabet)
+		if err != nil {
+			return err
 		}
 
-		cfg.alphabet = trimmed
+		cfg.alphabet = symbols
 
 		return nil
 	}
 }
 
-// WithBackupHasher sets a custom hasher for backup codes.
+// WithBackupHasher sets a custom hasher. It cannot be combined with another
+// hasher option.
 func WithBackupHasher(hasher BackupHasher) BackupOption {
 	return func(cfg *backupConfig) error {
 		if hasher == nil {
-			return ErrInvalidMFAConfig
+			return fmt.Errorf("%w: backup hasher must not be nil", ErrInvalidMFAConfig)
 		}
 
-		if cfg.hasherSet {
-			return ErrMFAConflictingOptions
-		}
-
-		cfg.hasher = hasher
-		cfg.hasherSet = true
-
-		return nil
+		return cfg.setHasher(hasher)
 	}
 }
 
-// WithBackupHasherArgon2id configures Argon2id hashing for backup codes.
+// WithBackupHasherArgon2id hashes new codes with Argon2id and the given
+// parameters. It cannot be combined with another hasher option.
+//
+// The default is [password.Argon2idInteractive]. Backup codes are random and
+// far stronger than passwords, and a wrong code is hashed once per stored
+// hash, so the heavier password presets add cost without adding much safety.
+// Codes hashed under other Argon2id parameters stay valid: the parameters are
+// read from each stored hash.
 func WithBackupHasherArgon2id(params password.Argon2idParams) BackupOption {
 	return func(cfg *backupConfig) error {
-		if cfg.hasherSet {
-			return ErrMFAConflictingOptions
-		}
-
 		hasher, err := password.NewArgon2id(params)
 		if err != nil {
-			return fmt.Errorf(mfaWrapFormat, ErrInvalidMFAConfig, err)
+			return fmt.Errorf("%w: argon2id: %w", ErrInvalidMFAConfig, err)
 		}
 
-		cfg.hasher = argon2idBackupHasher{hasher: hasher}
-		cfg.hasherSet = true
-
-		return nil
+		return cfg.setHasher(passwordHasher{hasher: hasher})
 	}
 }
 
-// WithBackupHasherBcrypt configures bcrypt hashing for backup codes.
+// WithBackupHasherBcrypt hashes new codes with bcrypt at the given cost. It
+// cannot be combined with another hasher option.
+//
+// Stored Argon2id hashes cannot be read by a manager configured for bcrypt,
+// nor the other way around.
 func WithBackupHasherBcrypt(cost int) BackupOption {
 	return func(cfg *backupConfig) error {
-		if cfg.hasherSet {
-			return ErrMFAConflictingOptions
-		}
-
 		hasher, err := password.NewBcrypt(cost)
 		if err != nil {
-			return fmt.Errorf(mfaWrapFormat, ErrInvalidMFAConfig, err)
+			return fmt.Errorf("%w: bcrypt: %w", ErrInvalidMFAConfig, err)
 		}
 
-		cfg.hasher = bcryptBackupHasher{hasher: hasher}
-		cfg.hasherSet = true
-
-		return nil
+		return cfg.setHasher(passwordHasher{hasher: hasher})
 	}
 }
 
-// WithBackupCodeReader sets the randomness source for backup code generation.
+// WithBackupCodeReader replaces the source of randomness, which is
+// [crypto/rand.Reader] by default. It is meant for tests: codes are only as
+// unpredictable as the reader. The reader must be safe for concurrent use if
+// the manager is.
 func WithBackupCodeReader(reader io.Reader) BackupOption {
 	return func(cfg *backupConfig) error {
 		if reader == nil {
-			return ErrInvalidMFAConfig
+			return fmt.Errorf("%w: reader must not be nil", ErrInvalidMFAConfig)
 		}
 
 		cfg.reader = reader
@@ -331,181 +533,56 @@ func WithBackupCodeReader(reader io.Reader) BackupOption {
 	}
 }
 
-// WithBackupRateLimiter sets a rate limiter for backup code verification.
+// WithBackupRateLimiter makes [BackupCodeManager.Verify] consult limiter
+// before every attempt and report the outcome to it afterwards. See
+// [RateLimiter].
+//
+// A manager is normally shared by all accounts, so the limiter must tell
+// accounts apart, for example by reading the account from the context given
+// to Verify. A limiter that keeps a single count would limit every account
+// together.
 func WithBackupRateLimiter(limiter RateLimiter) BackupOption {
 	return func(cfg *backupConfig) error {
 		if limiter == nil {
-			return ErrInvalidMFAConfig
+			return fmt.Errorf("%w: rate limiter must not be nil", ErrInvalidMFAConfig)
 		}
 
-		cfg.rateLimiter = limiter
+		cfg.limiter = limiter
 
 		return nil
 	}
 }
 
-func defaultBackupConfig() backupConfig {
-	return backupConfig{
-		count:     backupDefaultCount,
-		length:    backupDefaultLength,
-		groupSize: backupDefaultGroupSize,
-		alphabet:  backupDefaultAlphabet,
-		reader:    rand.Reader,
-	}
-}
-
-func validateBackupConfig(cfg *backupConfig) error {
-	if cfg.count < backupMinCount || cfg.count > backupMaxCount {
-		return ErrInvalidMFAConfig
+// parseAlphabet upper-cases an alphabet and checks that it is large enough,
+// free of repeats, and made of characters that survive being read aloud,
+// typed and upper-cased.
+func parseAlphabet(alphabet string) ([]byte, error) {
+	symbols := []byte(strings.TrimSpace(alphabet))
+	if len(symbols) < backupMinAlphabetSize {
+		return nil, fmt.Errorf("%w: alphabet needs at least %d symbols, got %d", ErrInvalidMFAConfig, backupMinAlphabetSize, len(symbols))
 	}
 
-	if cfg.length < backupMinLength || cfg.length > backupMaxLength {
-		return ErrInvalidMFAConfig
-	}
+	var seen [byteValues]bool
 
-	if cfg.groupSize < backupGroupDisabled || cfg.groupSize > cfg.length {
-		return ErrInvalidMFAConfig
-	}
-
-	if strings.TrimSpace(cfg.alphabet) == "" {
-		return ErrInvalidMFAConfig
-	}
-
-	if cfg.reader == nil {
-		return ErrInvalidMFAConfig
-	}
-
-	return nil
-}
-
-func resolveBackupHasher(cfg *backupConfig) (BackupHasher, error) {
-	if cfg.hasher != nil {
-		return cfg.hasher, nil
-	}
-
-	hasher, err := password.NewArgon2id(password.Argon2idBalanced())
-	if err != nil {
-		return nil, fmt.Errorf(mfaWrapFormat, ErrInvalidMFAConfig, err)
-	}
-
-	return argon2idBackupHasher{hasher: hasher}, nil
-}
-
-func normalizeAlphabet(alphabet string) (string, [byteRange]bool, error) {
-	var allowed [byteRange]bool
-
-	normalized := strings.ToUpper(strings.TrimSpace(alphabet))
-	if normalized == "" {
-		return "", allowed, ErrInvalidMFAConfig
-	}
-
-	for i := range len(normalized) {
-		ch := normalized[i]
-		if ch < '0' || ch > 'Z' || (ch > '9' && ch < 'A') {
-			return "", allowed, ErrInvalidMFAConfig
+	for index, symbol := range symbols {
+		if symbol >= 'a' && symbol <= 'z' {
+			symbol -= 'a' - 'A'
+			symbols[index] = symbol
 		}
 
-		if allowed[ch] {
-			return "", allowed, ErrInvalidMFAConfig
+		isDigit := symbol >= '0' && symbol <= '9'
+		isLetter := symbol >= 'A' && symbol <= 'Z'
+
+		if !isDigit && !isLetter {
+			return nil, fmt.Errorf("%w: alphabet may only contain A-Z and 0-9", ErrInvalidMFAConfig)
 		}
 
-		allowed[ch] = true
-	}
-
-	if len(normalized) < backupMinAlphabetSize {
-		return "", allowed, ErrInvalidMFAConfig
-	}
-
-	return normalized, allowed, nil
-}
-
-func (m *BackupCodeManager) normalizeBackupCode(code string) (string, error) {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return "", ErrMFAInvalidCode
-	}
-
-	normalized := make([]byte, 0, len(trimmed))
-
-	for i := range len(trimmed) {
-		ch := trimmed[i]
-		switch ch {
-		case ' ', '-':
-			continue
-		default:
-			// No-op: non-separator characters are validated in the logic below.
+		if seen[symbol] {
+			return nil, fmt.Errorf("%w: alphabet repeats %q", ErrInvalidMFAConfig, symbol)
 		}
 
-		if ch >= 'a' && ch <= 'z' {
-			ch -= ('a' - 'A')
-		}
-
-		if !m.allowed[ch] {
-			return "", ErrMFAInvalidCode
-		}
-
-		normalized = append(normalized, ch)
+		seen[symbol] = true
 	}
 
-	if len(normalized) != m.cfg.length {
-		return "", ErrMFAInvalidCode
-	}
-
-	return string(normalized), nil
-}
-
-func (m *BackupCodeManager) generateRawCode() (string, error) {
-	output := make([]byte, m.cfg.length)
-
-	alphabetSize := len(m.alphabet)
-	if alphabetSize == 0 || alphabetSize > byteRange {
-		return "", ErrInvalidMFAConfig
-	}
-
-	limit := byteRange - (byteRange % alphabetSize)
-
-	for i := range output {
-		for {
-			var buf [1]byte
-
-			_, err := io.ReadFull(m.reader, buf[:])
-			if err != nil {
-				return "", ewrap.Wrap(err, "failed to read random bytes for backup code")
-			}
-
-			if int(buf[0]) >= limit {
-				continue
-			}
-
-			output[i] = m.alphabet[int(buf[0])%alphabetSize]
-
-			break
-		}
-	}
-
-	return string(output), nil
-}
-
-func formatBackupCode(code string, groupSize int) string {
-	if groupSize <= backupGroupDisabled || groupSize >= len(code) {
-		return code
-	}
-
-	separatorCount := len(code) / groupSize
-	if len(code)%groupSize == 0 {
-		separatorCount--
-	}
-
-	var builder strings.Builder
-	builder.Grow(len(code) + separatorCount)
-
-	for i := range len(code) {
-		if i > 0 && i%groupSize == 0 {
-			builder.WriteString(backupGroupSeparator)
-		}
-
-		builder.WriteByte(code[i])
-	}
-
-	return builder.String()
+	return symbols, nil
 }

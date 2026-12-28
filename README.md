@@ -185,40 +185,52 @@ _ = verifier.Verify(token, &jwt.RegisteredClaims{})
 package main
 
 import (
+ "context"
  "fmt"
 
  "github.com/hyp3rd/sectools/pkg/mfa"
 )
 
 func main() {
- key, err := mfa.GenerateTOTPKey(
-  mfa.WithTOTPKeyIssuer("sectools"),
-  mfa.WithTOTPKeyAccountName("user@example.com"),
- )
+ ctx := context.Background()
+
+ // Enrollment: show the key to the user's authenticator app.
+ key, err := mfa.GenerateTOTPKey("sectools", "user@example.com")
  if err != nil {
   panic(err)
  }
 
- fmt.Println(key.URL())
+ fmt.Println(key) // a description; key.URL() and key.Secret() hold the secret
 
+ // Verification: build a verifier from the stored secret.
  totp, err := mfa.NewTOTP(key.Secret())
  if err != nil {
   panic(err)
  }
 
- ok, err := totp.Verify("123456")
+ // lastStep is the step returned by the user's previous successful
+ // verification, or 0. It is what stops a code from being used twice.
+ var lastStep uint64
+
+ lastStep, err = totp.Verify(ctx, "123456", lastStep)
  if err != nil {
-  panic(err)
+  // Deny: the code is wrong, malformed or already used.
+  return
  }
 
- _ = ok
+ // Store lastStep for the user, then grant access.
+ _ = lastStep
 }
 ```
+
+### MFA (backup codes)
 
 ```go
 package main
 
 import (
+ "context"
+
  "github.com/hyp3rd/sectools/pkg/mfa"
 )
 
@@ -233,8 +245,15 @@ func main() {
   panic(err)
  }
 
- // Store set.Hashes and display set.Codes once.
- _, _, _ = manager.Verify(set.Codes[0], set.Hashes)
+ // Show set.Codes to the user once and store set.Hashes.
+ index, err := manager.Verify(context.Background(), set.Codes[0], set.Hashes)
+ if err != nil {
+  // Deny: no stored hash matches the code.
+  return
+ }
+
+ // Delete set.Hashes[index]: the code is spent.
+ _ = index
 }
 ```
 

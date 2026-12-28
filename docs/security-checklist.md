@@ -28,10 +28,14 @@ This checklist is a quick reference for teams using sectools in production.
 ## MFA
 
 - Use `pkg/mfa` for TOTP/HOTP with drift handling and validated secrets.
-- Keep TOTP skew and HOTP look-ahead windows small to reduce replay risk.
-- Rate limit OTP and backup code verification attempts.
-- Store MFA secrets securely; avoid logging provisioning URLs or raw secrets.
-- Store only hashed backup codes and delete them after first use.
+- Pass the last accepted step to `TOTP.Verify` and the stored counter to `HOTP.Verify`, and store what they return
+  before granting access. That is what makes a code single-use.
+- Store the new step or counter with a compare-and-swap on the old value, so two requests cannot spend one code.
+- Keep TOTP skew and HOTP look-ahead windows small; every extra step is another code a guess can match.
+- Rate limit OTP and backup code verification per account with a `RateLimiter`, and lock after repeated failures.
+- Treat every non-nil error from a verification as a denial, and show users one message for all rejected codes.
+- Encrypt MFA secrets at rest; never log secrets, `Key.URL()` output, QR images or backup codes.
+- Store only hashed backup codes, and delete the matched hash atomically when a code is used.
 
 ## Random Tokens
 

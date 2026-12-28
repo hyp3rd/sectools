@@ -7,7 +7,7 @@ supporting implementations in `internal/`.
 
 - `pkg/io`: secure file read/write helpers.
 - `pkg/auth`: JWT and PASETO helpers with strict validation.
-- `pkg/mfa`: TOTP/HOTP helpers for multi-factor authentication.
+- `pkg/mfa`: TOTP/HOTP verification, authenticator keys and backup codes.
 - `pkg/password`: password hashing helpers.
 - `pkg/validate`: email and URL validation helpers.
 - `pkg/tokens`: random token generation and validation helpers.
@@ -261,83 +261,196 @@ Behavior:
 
 ## pkg/mfa
 
-### TOTP and HOTP
+Second factors for sign-in: TOTP (RFC 6238), HOTP (RFC 4226), and single-use backup codes.
+
+The package is stateless. It creates keys, computes codes and checks them; the application stores the secrets, the
+last accepted time step or counter, and the hashes of unused backup codes. Every verification takes the stored state
+as an argument and returns the state to store next. A `nil` error is the only sign of success.
+
+### Keys and enrollment
 
 ```go
-func GenerateTOTPKey(opts ...TOTPKeyOption) (*otp.Key, error)
-func NewTOTP(secret string, opts ...TOTPOption) (*TOTP, error)
-func (t *TOTP) Generate() (string, error)
-func (t *TOTP) Verify(code string) (bool, error)
-func (t *TOTP) VerifyWithStep(code string) (bool, uint64, error)
+func GenerateTOTPKey(issuer, accountName string, opts ...TOTPKeyOption) (*Key, error)
+func GenerateHOTPKey(issuer, accountName string, opts ...HOTPKeyOption) (*Key, error)
+func ParseKeyURI(uri string) (*Key, error)
 
-func GenerateHOTPKey(opts ...HOTPKeyOption) (*otp.Key, error)
-func NewHOTP(secret string, opts ...HOTPOption) (*HOTP, error)
-func (h *HOTP) Generate(counter uint64) (string, error)
-func (h *HOTP) Verify(code string, counter uint64) (bool, uint64, error)
-func (h *HOTP) Resync(code1 string, code2 string, counter uint64) (bool, uint64, error)
+func (k Key) Type() KeyType // KeyTypeTOTP or KeyTypeHOTP
+func (k Key) Issuer() string
+func (k Key) AccountName() string
+func (k Key) Secret() string
+func (k Key) Algorithm() Algorithm
+func (k Key) Digits() Digits
+func (k Key) Period() time.Duration
+func (k Key) Counter() uint64
+func (k Key) URL() string
+func (k Key) Image(width, height int) (image.Image, error)
+func (k Key) TOTP(opts ...TOTPOption) (*TOTP, error)
+func (k Key) HOTP(opts ...HOTPOption) (*HOTP, error)
 ```
 
 Behavior:
 
-- TOTP defaults to a 30s period, 6 digits, HMAC-SHA1, and 1-step skew.
-- HOTP defaults to 6 digits, HMAC-SHA1, and a 3-step look-ahead window.
-- Secrets must be base32 and meet the minimum byte length (default 16 bytes).
-- `GenerateTOTPKey`/`GenerateHOTPKey` return provisioning keys with `otpauth://` URLs.
-- `otp.Key` exposes `URL()` and `Image()` for QR provisioning.
-- Store secrets securely and avoid logging provisioning URLs.
-- Update the HOTP counter only when `Verify` returns ok.
-- Use `VerifyWithStep` to store the last accepted TOTP step and reject replays.
-- Use `Resync` with two consecutive HOTP codes to recover a drifting counter.
-- Configure rate limiting with `WithTOTPRateLimiter`, `WithHOTPRateLimiter`, and `WithBackupRateLimiter`.
+- A `Key` is what an authenticator app needs: the secret, the code parameters, and the issuer and account names it
+  displays.
+- Defaults are a 20-byte secret, 6 digits, HMAC-SHA1 and, for TOTP, a 30s period. These are the only settings every
+  authenticator app supports.
+- Issuer and account name are required, are trimmed, and must not contain a colon or control characters.
+- `URL()` returns an `otpauth://` URI with every parameter spelled out and names escaped correctly. HOTP URIs carry
+  the `counter` parameter. `Image()` renders that URI as a QR code.
+- `ParseKeyURI` reads URIs written by `URL()` and by other tools, in any parameter order. It rejects what the package
+  cannot verify (unsupported type, algorithm, digits or period; secrets under 10 or over 64 bytes; repeated
+  parameters). Its errors never quote the URI.
+- `Key.TOTP()` and `Key.HOTP()` build a verifier with the key's own parameters, which is the simplest way to confirm
+  an enrollment.
+- `Secret()`, `URL()` and `Image()` expose the secret. `fmt` never prints it: the usual verbs print a redacted
+  description, and neither a `Key` nor a verifier gives its secret away when a struct containing one is printed.
+- `Image()` fills the picture almost to the edge. Show it on a light background with a margin around it.
+
+Options:
+
+- `WithTOTPKeyDigits` / `WithHOTPKeyDigits`: `DigitsSix` (default) or `DigitsEight`.
+- `WithTOTPKeyAlgorithm` / `WithHOTPKeyAlgorithm`: `AlgorithmSHA1` (default), `AlgorithmSHA256`, `AlgorithmSHA512`.
+  Several authenticator apps ignore this parameter and always use SHA-1.
+- `WithTOTPKeyPeriod`: whole seconds from 15s to 5m (default 30s).
+- `WithTOTPKeySecretSize` / `WithHOTPKeySecretSize`: 10 to 64 bytes (default 20).
 
 Example:
 
 ```go
 import "github.com/hyp3rd/sectools/pkg/mfa"
 
-key, err := mfa.GenerateTOTPKey(
- mfa.WithTOTPKeyIssuer("sectools"),
- mfa.WithTOTPKeyAccountName("user@example.com"),
-)
+key, err := mfa.GenerateTOTPKey("sectools", "user@example.com")
 if err != nil {
  panic(err)
 }
 
-totp, err := mfa.NewTOTP(key.Secret())
+// Show key.Image(256, 256) as a QR code, or key.Secret() for manual entry.
+
+// Confirm that the app produces a valid code before enabling the factor.
+totp, err := key.TOTP()
 if err != nil {
  panic(err)
 }
 
-ok, err := totp.Verify("123456")
+step, err := totp.Verify(ctx, codeFromUser, 0)
 if err != nil {
- panic(err)
+ return err
 }
-if !ok {
- panic("invalid code")
-}
+
+// Store key.Secret() (encrypted) and step with the user's account.
 ```
+
+### TOTP
+
+```go
+func NewTOTP(secret string, opts ...TOTPOption) (*TOTP, error)
+func (t *TOTP) Generate() (string, error)
+func (t *TOTP) Verify(ctx context.Context, code string, lastStep uint64) (uint64, error)
+```
+
+Behavior:
+
+- The secret is base32. Lower case, padding, spaces and hyphens are accepted. It must decode to 16 to 64 bytes.
+- `Verify` accepts a code only for a time step later than `lastStep`, so a code cannot be used twice. Pass the step
+  returned by the previous successful verification, or `0` if there has been none, and store the returned step
+  before granting access.
+- The current step and the steps within the allowed skew are checked. If one code matches two steps, the newer one
+  is returned.
+- On failure `lastStep` is returned unchanged, so storing the result is always safe.
+- White space and hyphens in the code are ignored (`"123 456"`).
+- Persist the new step with a compare-and-swap on the old one (`UPDATE ... WHERE last_step = ?`); two requests
+  carrying the same code can arrive at once.
+
+Options:
+
+- `WithTOTPDigits`, `WithTOTPAlgorithm`: as for keys; they must match the authenticator.
+- `WithTOTPPeriod`: whole seconds from 15s to 5m (default 30s).
+- `WithTOTPAllowedSkew`: steps accepted before and after the current one, 0 to 3 (default 1).
+- `WithTOTPSecretMinBytes`: smallest accepted secret, 10 to 64 bytes (default 16).
+- `WithTOTPClock`: replaces `time.Now`, for tests.
+- `WithTOTPRateLimiter`: see [Rate limiting](#rate-limiting).
+
+Example:
+
+```go
+totp, err := mfa.NewTOTP(user.Secret)
+if err != nil {
+ return err
+}
+
+step, err := totp.Verify(ctx, code, user.LastStep)
+if err != nil {
+ return err // deny
+}
+
+// Fails if another request already advanced the step.
+return store.AdvanceStep(ctx, user.ID, user.LastStep, step)
+```
+
+### HOTP
+
+```go
+func NewHOTP(secret string, opts ...HOTPOption) (*HOTP, error)
+func (h *HOTP) Generate(counter uint64) string
+func (h *HOTP) Verify(ctx context.Context, code string, counter uint64) (uint64, error)
+func (h *HOTP) Resync(ctx context.Context, first, second string, counter uint64) (uint64, error)
+```
+
+Behavior:
+
+- `Verify` checks the stored counter and the look-ahead window after it, and returns the counter to store next
+  (the matching counter plus one). If a code matches more than one counter in the window, the highest is used, so
+  no code is accepted twice.
+- `Resync` takes two consecutive codes and searches a wider window, for tokens that have run ahead.
+- On failure the counter is returned unchanged. A returned counter is never lower than the one passed in, and a
+  counter at its maximum is refused with `ErrMFAInvalidCounter` rather than wrapping to zero.
+- Persist the new counter with a compare-and-swap on the old one.
+
+Options:
+
+- `WithHOTPDigits`, `WithHOTPAlgorithm`: as for keys; they must match the token.
+- `WithHOTPWindow`: look-ahead of `Verify`, 0 to 10 counters (default 3).
+- `WithHOTPResyncWindow`: window of `Resync`, 0 to 20 counters (default 10).
+- `WithHOTPSecretMinBytes`: smallest accepted secret, 10 to 64 bytes (default 16).
+- `WithHOTPRateLimiter`: see [Rate limiting](#rate-limiting).
 
 ### Backup codes
 
 ```go
 func NewBackupCodeManager(opts ...BackupOption) (*BackupCodeManager, error)
 func (m *BackupCodeManager) Generate() (BackupCodeSet, error)
-func (m *BackupCodeManager) Verify(code string, hashes []string) (bool, []string, error)
+func (m *BackupCodeManager) Verify(ctx context.Context, code string, hashes []string) (int, error)
 ```
 
 Behavior:
 
-- Generates grouped codes for user display and hashed codes for storage.
-- Normalizes input by removing spaces/hyphens and uppercasing.
-- Uses Argon2id (balanced) for hashing by default; configurable via options.
-- `Verify` returns the remaining hashes with the matched entry removed.
-- Store only hashes; backup codes are one-time use.
+- `Generate` returns `Codes` to show the user once and `Hashes` to store, in the same order.
+- By default a set has 10 codes of 12 characters (60 bits each), displayed as `XXXX-XXXX-XXXX` and hashed with
+  Argon2id (`password.Argon2idInteractive()`).
+- `Verify` returns the index of the hash the code matches, or `-1` with an error. Delete that hash before granting
+  access: delete the one row and check that a row was deleted. Writing back "the hashes that are left" lets two
+  concurrent requests spend the same code.
+- Input is normalized: lower case, spaces and hyphens are accepted. Malformed input is rejected before any hashing.
+- A stored hash that cannot be read does not block the other codes. If nothing matches and a hash was unreadable,
+  the error is `ErrMFABackupVerificationFailed`, not `ErrMFAInvalidCode`.
+- A wrong code is hashed once per stored hash. With the default hasher each hash takes milliseconds of CPU time on
+  up to four cores and 64 MiB of memory, so always rate limit verification.
+- Argon2id parameters are read from each stored hash, so changing the preset does not invalidate stored codes.
+  Argon2id and bcrypt hashes cannot be mixed in one manager.
+
+Options:
+
+- `WithBackupCodeCount`: 1 to 20 codes (default 10).
+- `WithBackupCodeLength`: 8 to 32 characters (default 12). Changing it invalidates stored codes.
+- `WithBackupCodeGroupSize`: characters between hyphens (default 4; 0 disables grouping).
+- `WithBackupCodeAlphabet`: at least 16 distinct characters from A-Z and 0-9. The default omits I, O, 0 and 1.
+- `WithBackupHasherArgon2id`, `WithBackupHasherBcrypt`, `WithBackupHasher`: choose one.
+- `WithBackupCodeReader`: replaces `crypto/rand.Reader`, for tests.
+- `WithBackupRateLimiter`: see [Rate limiting](#rate-limiting).
 
 Example:
 
 ```go
-import "github.com/hyp3rd/sectools/pkg/mfa"
-
 manager, err := mfa.NewBackupCodeManager()
 if err != nil {
  panic(err)
@@ -348,15 +461,103 @@ if err != nil {
  panic(err)
 }
 
-// Persist set.Hashes and show set.Codes to the user once.
-ok, remaining, err := manager.Verify(set.Codes[0], set.Hashes)
+// Show set.Codes to the user once and store set.Hashes.
+
+index, err := manager.Verify(ctx, code, storedHashes)
 if err != nil {
- panic(err)
+ return err // deny
 }
 
-_ = remaining
-_ = ok
+// Fails unless exactly this hash is still stored.
+return store.DeleteBackupHash(ctx, user.ID, storedHashes[index])
 ```
+
+### Rate limiting
+
+```go
+type RateLimiter interface {
+ Allow(ctx context.Context) (bool, error)
+ Record(ctx context.Context, success bool)
+}
+
+type RateLimiterFunc func(ctx context.Context) (bool, error)
+```
+
+Behavior:
+
+- A six-digit code can be guessed in a million tries and, with the default skew, three codes are valid at any moment.
+  Verification must be rate limited per account.
+- With a limiter attached, each verification calls `Allow`, checks the code, then calls `Record` with the outcome.
+  If `Allow` returns `false` or an error, the code is not checked and the error matches `ErrMFARateLimited`.
+- The limit must apply per account, and a limiter is not told which account is being verified. Either give each
+  account its own limiter (natural for `TOTP` and `HOTP`, which are built per account), or use one limiter that
+  reads the account from the context passed to `Verify`.
+- A `BackupCodeManager` is normally shared by all accounts, so its limiter must read the account from the context.
+  A limiter with a single count on a shared verifier limits everyone together: one account under attack locks the
+  others out, and any successful sign-in gives the attacker a fresh start.
+- `Record` receives the context without its cancellation, so an outcome is still stored after a client disconnects.
+- To lock after consecutive failures, count the attempt in `Allow` and clear the count in `Record` on success.
+  Counting failures in `Record` instead lets simultaneous requests all pass `Allow` first.
+- `RateLimiterFunc` adapts a function that only meters the rate of attempts, such as a token bucket.
+
+### MFA errors
+
+Errors carry detail and are matched with `errors.Is`.
+
+- `ErrMFAInvalidCode`: the code is malformed, wrong, or already used. Show users one message for all three.
+- `ErrMFACodeReused`: a TOTP code was correct but already used. It also matches `ErrMFAInvalidCode`.
+- `ErrMFARateLimited`: a rate limiter refused the attempt or could not be consulted.
+- `ErrMFAInvalidCounter`: an HOTP counter has no room left to advance.
+- `ErrMFAInvalidTime`: the clock is before the Unix epoch.
+- `ErrMFAInvalidSecret`, `ErrMFASecretTooShort`, `ErrMFASecretTooLong`: a secret was rejected.
+- `ErrMFAInvalidKeyURI`: an `otpauth://` URI was rejected.
+- `ErrMFAMissingIssuer`, `ErrMFAMissingAccountName`: a key was requested without a name.
+- `ErrInvalidMFAConfig`, `ErrMFAConflictingOptions`: an option is out of range or contradicts another. The message
+  names the setting.
+- `ErrMFABackupGenerationFailed`, `ErrMFABackupHashFailed`, `ErrMFABackupVerificationFailed`: a backup-code
+  operation could not be carried out.
+
+The package never writes a secret, a code or a key URI into an error. Errors from a custom `RateLimiter` or
+`BackupHasher` are wrapped as they are.
+
+### Migrating pkg/mfa from v1.3.0
+
+The package no longer depends on `github.com/pquerna/otp`. Secrets, stored backup-code hashes and the numeric values
+of `Algorithm` and `Digits` are unchanged, so no stored data needs converting.
+
+| v1.3.0                                                                    | Now                                                                        |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `GenerateTOTPKey(WithTOTPKeyIssuer(i), WithTOTPKeyAccountName(a))`        | `GenerateTOTPKey(i, a)` (same for `GenerateHOTPKey`)                       |
+| `*otp.Key`                                                                | `*mfa.Key`                                                                 |
+| `key.String()` returned the URI                                           | `key.URL()`; `key.String()` is a redacted description                      |
+| `key.Period()` returned seconds as `uint64`                               | `key.Period()` returns a `time.Duration`                                   |
+| `otp.NewKeyFromURL(uri)`                                                  | `mfa.ParseKeyURI(uri)`                                                     |
+| `totp.Verify(code) (bool, error)`                                         | `totp.Verify(ctx, code, lastStep) (step, error)`                           |
+| `totp.VerifyWithStep(code) (bool, uint64, error)`                         | `totp.Verify(ctx, code, lastStep) (step, error)`                           |
+| `hotp.Generate(counter) (string, error)`                                  | `hotp.Generate(counter) string`                                            |
+| `hotp.Verify(code, counter) (bool, uint64, error)`                        | `hotp.Verify(ctx, code, counter) (next, error)`                            |
+| `hotp.Resync(code1, code2, counter) (bool, uint64, error)`                | `hotp.Resync(ctx, first, second, counter) (next, error)`                   |
+| `manager.Verify(code, hashes) (bool, []string, error)`                    | `manager.Verify(ctx, code, hashes) (index, error)`; delete `hashes[index]` |
+| `RateLimiter.Allow() (bool, error)`                                       | `Allow(ctx) (bool, error)` and `Record(ctx, success)`                      |
+| a malformed code returned `ErrMFAInvalidCode`, a wrong one `(false, nil)` | both return `ErrMFAInvalidCode`                                            |
+| `Algorithm` and `Digits` were aliases of the `otp` types                  | they are types of this package, with the same constants                    |
+| backup codes hashed with `password.Argon2idBalanced()` by default         | `password.Argon2idInteractive()` by default; old hashes still verify       |
+
+Behavior that changed without a change of signature:
+
+- Errors now carry detail. Compare them with `errors.Is`: `err == mfa.ErrMFASecretTooShort` still compiles and no
+  longer matches.
+- A code may be typed with white space or hyphens (`"123 456"`). v1.3.0 rejected it.
+- A secret whose base32 text has an impossible length (a stray or missing character) is rejected by `NewTOTP` and
+  `NewHOTP`. v1.3.0 accepted it there and then failed on every `Generate` and `Verify`.
+- Only ASCII white space and hyphens are stripped from a secret, and only ASCII letters are upper-cased. v1.3.0 also
+  accepted other Unicode spaces around a secret and a few non-ASCII letters that upper-case to ASCII ones.
+- A clock before the Unix epoch is an error (`ErrMFAInvalidTime`). v1.3.0 computed a code for it.
+- Issuer and account names containing a colon or control characters are rejected.
+- An HOTP code that matches two counters in the look-ahead window advances the counter past both. v1.3.0 stopped at
+  the first.
+- A correct backup code is accepted even when another stored hash cannot be read. v1.3.0 failed the whole
+  verification. A wrong code in that situation returns `ErrMFABackupVerificationFailed`, as before.
 
 ## pkg/password
 
